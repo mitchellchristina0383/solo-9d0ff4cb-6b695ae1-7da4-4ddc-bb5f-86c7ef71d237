@@ -160,23 +160,28 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertLessEqual(self.manager.pool.peak_active, 2)
         self.assertGreaterEqual(self.manager.pool.peak_active, 1)
 
-    def test_one_bad_page_fails_its_batch_but_other_batch_succeeds(self) -> None:
+    def test_one_bad_page_enters_repair_but_other_batch_succeeds(self) -> None:
         bad = self._start_batch("batch_bad", "a")
         good = self._start_batch("batch_a", "b")
 
-        bad = self.manager.wait_job(bad.id, timeout=120)
+        bad = self.manager.wait_status(bad.id, {"repair", "failed"}, timeout=120)
         good = self.manager.wait_job(good.id, timeout=120)
 
-        # 坏批次：标出册名+页名+原因，不出样张
-        self.assertEqual(bad.status, "failed")
+        # 坏批次：标出册名+页名+原因，进入待补传、不出样张
+        self.assertEqual(bad.status, "repair")
         self.assertIsNotNone(bad.error)
         self.assertEqual(len(bad.failed_pages), 1)
         failed = bad.failed_pages[0]
         self.assertEqual(failed["volume"], "坏册")
         self.assertEqual(failed["page"], "broken.png")
         self.assertTrue(failed["error"])
-        self.assertFalse(bad.sheet_path.exists(), "失败批次不得生成样张文件")
+        self.assertFalse(bad.sheet_path.exists(), "待补传批次不得生成样张文件")
         self.assertIsNone(bad.sheet_url)
+        # 补传记录已按 册键:页序 建立
+        self.assertEqual(set(bad.repairs), {f"{failed['volume_key']}:{failed['page_index']}"})
+        rec = next(iter(bad.repairs.values()))
+        self.assertEqual(rec["status"], "waiting")
+        self.assertEqual(rec["attempts"], 0)
 
         # 好批次照常完成
         self.assertEqual(good.status, "done", msg=good.error)
@@ -186,6 +191,9 @@ class PipelineIntegrationTests(unittest.TestCase):
         # 坏批次里的好页也确实完成了解码计数
         self.assertEqual(bad.pages_ok, 3)  # 好册 2 页 + 坏册 good.png
         self.assertEqual(bad.pages_failed, 1)
+
+        # 待补传期间样张文件仍不存在（下载 409 在 HTTP 测试中覆盖）
+        self.assertFalse(bad.sheet_path.exists())
 
     def test_invalid_zip_is_marked_failed(self) -> None:
         job = self._start_batch("notazip", "a")

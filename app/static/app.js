@@ -12,7 +12,19 @@
   const refreshBtn = document.getElementById("refresh-btn");
   const stationActive = document.getElementById("station-active");
 
-  const STATUS_TEXT = { processing: "处理中", done: "已完成", failed: "失败" };
+  const STATUS_TEXT = {
+    processing: "处理中",
+    repair: "待补传",
+    done: "已完成",
+    failed: "失败",
+  };
+  const REPAIR_STATUS_TEXT = {
+    waiting: "等待补传",
+    queued: "已受理排队",
+    rendering: "补传缩图中",
+    done: "补传成功",
+    failed: "补传失败",
+  };
 
   // ---------- 文件选择 / 拖拽 ----------
   function bindSlot(slot) {
@@ -156,11 +168,13 @@
 
     const volumeList = h("div", "volume-list");
 
-    const errorPanel = h("div", "error-panel");
-    errorPanel.hidden = true;
-    const errorTitle = h("h3", "", "解码失败页面（本批不出样张）");
-    const failedList = h("ul", "failed-list");
-    errorPanel.append(errorTitle, failedList);
+    const repairPanel = h("div", "repair-panel");
+    repairPanel.hidden = true;
+    const repairTitle = h("h3", "", "坏页补传（按册 / 页补传 PNG，原批次号不变）");
+    const repairList = h("ul", "repair-list");
+    const repairHint = h("p", "repair-hint");
+    repairHint.textContent = "同一页可反复补传，只认最后受理的文件；所有坏页补传缩图齐备后自动出样张，下载链接不变。";
+    repairPanel.append(repairTitle, repairList, repairHint);
 
     const batchError = h("p", "batch-error");
     batchError.hidden = true;
@@ -182,28 +196,164 @@
 
     const log = h("ul", "event-log");
 
-    card.append(head, stageLine, track, stats, volumeList, errorPanel, batchError, sheetBlock, log);
+    card.append(head, stageLine, track, stats, volumeList, repairPanel, batchError, sheetBlock, log);
     card._refs = {
       statusPill, spinner, stageText, bar, pagesStat, volStat,
-      volumeList, errorPanel, failedList, batchError, sheetBlock,
+      volumeList, repairPanel, repairList, batchError, sheetBlock,
       dlBtn, openBtn, img, log,
     };
+    card._repairRows = new Map();
     cards.set(job.id, card);
     return card;
+  }
+
+  // ---------- 坏页补传面板 ----------
+  function ensureRepairRow(card, repair) {
+    let row = card._repairRows.get(repair.key);
+    if (row) return row;
+    row = h("li", "repair-row");
+    row.dataset.key = repair.key;
+
+    const head = h("div", "repair-row-head");
+    const ref = h("span", "page-ref", "【" + repair.volume + "】" + repair.page);
+    const badge = h("span", "repair-badge");
+    head.append(ref, badge);
+
+    const reason = h("p", "repair-reason");
+    reason.hidden = true;
+
+    const actions = h("div", "repair-actions");
+    const fileInput = h("input", "repair-file");
+    fileInput.type = "file";
+    fileInput.accept = ".png,image/png";
+    const fileLabel = h("span", "repair-file-label", "未选择 PNG");
+    const uploadBtn = h("button", "btn btn-repair", "补传此页 PNG");
+    uploadBtn.type = "button";
+    const msg = h("span", "repair-msg");
+    actions.append(fileInput, fileLabel, uploadBtn, msg);
+
+    fileInput.addEventListener("change", () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f) {
+        fileLabel.textContent = "未选择 PNG";
+        return;
+      }
+      if (!/\.png$/i.test(f.name)) {
+        fileLabel.textContent = "只接受 .png 文件";
+        fileInput.value = "";
+        return;
+      }
+      fileLabel.textContent = f.name + "（" + (f.size / 1024).toFixed(1) + " KB）";
+    });
+    uploadBtn.addEventListener("click", () => submitRepair(card, repair, fileInput, uploadBtn, msg));
+
+    row.append(head, reason, actions);
+    card._refs.repairList.appendChild(row);
+    card._repairRows.set(repair.key, row);
+    row._refs = { badge, reason, fileInput, fileLabel, uploadBtn, msg };
+    return row;
+  }
+
+  async function submitRepair(card, repair, fileInput, uploadBtn, msg) {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) {
+      msg.textContent = "请先选择 PNG";
+      msg.className = "repair-msg err";
+      return;
+    }
+    const fd = new FormData();
+    fd.append("volume", repair.volume);
+    fd.append("page", repair.page);
+    fd.append("png", file);
+    uploadBtn.disabled = true;
+    uploadBtn.textContent = "上传中…";
+    msg.textContent = "正在受理补传…";
+    msg.className = "repair-msg";
+    try {
+      const resp = await fetch("/api/jobs/" + card.dataset.jobId + "/repairs", {
+        method: "POST",
+        body: fd,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || ("补传失败（HTTP " + resp.status + "）"));
+      msg.textContent = "已受理，等待工位出缩图";
+      msg.className = "repair-msg ok";
+      fileInput.value = "";
+      card._refs.repairList.querySelector('[data-key="' + cssEscape(repair.key) + '"] .repair-file-label')
+        .textContent = "未选择 PNG";
+      refreshJobs();
+    } catch (err) {
+      msg.textContent = String(err.message || err);
+      msg.className = "repair-msg err";
+    } finally {
+      uploadBtn.disabled = false;
+      uploadBtn.textContent = "补传此页 PNG";
+    }
+  }
+
+  function cssEscape(value) {
+    if (window.CSS && typeof window.CSS.escape === "function") {
+      return window.CSS.escape(value);
+    }
+    return String(value).replace(/[^a-zA-Z0-9_-]/g, (ch) => "\\" + ch);
+  }
+
+  function renderRepairPanel(card, job) {
+    const r = card._refs;
+    const repairs = job.repairs || [];
+    if (repairs.length === 0) {
+      r.repairPanel.hidden = true;
+      return;
+    }
+    // repair：面板常驻；done：保留最后一次补传结果（成功徽标、控件禁用）但收起面板。
+    const visible = job.status === "repair" ||
+      (job.status === "processing" && repairs.length > 0);
+    r.repairPanel.hidden = !visible;
+    repairs.forEach((repair) => {
+      const row = ensureRepairRow(card, repair);
+      const rr = row._refs;
+      rr.badge.className = "repair-badge " + repair.status;
+      rr.badge.textContent = REPAIR_STATUS_TEXT[repair.status] || repair.status;
+      if (repair.status === "failed" && repair.error) {
+        rr.reason.hidden = false;
+        rr.reason.textContent = "失败原因：" + repair.error +
+          (repair.attempts ? "（已补传 " + repair.attempts + " 次，可再次补传）" : "");
+      } else if (repair.status === "waiting" && repair.attempts === 0) {
+        const initial = (job.failed_pages || []).find(
+          (p) => p.volume === repair.volume && p.page === repair.page
+        ) || {};
+        rr.reason.hidden = false;
+        rr.reason.textContent = "初次解码失败原因：" + (initial.error || "解码失败");
+      } else {
+        rr.reason.hidden = true;
+        rr.reason.textContent = "";
+      }
+      // 出样张后禁用补传控件
+      const locked = job.status !== "repair";
+      rr.uploadBtn.disabled = locked;
+      rr.fileInput.disabled = locked;
+    });
   }
 
   function renderCard(job) {
     const card = ensureCard(job);
     const r = card._refs;
-    card.classList.remove("processing", "done", "failed");
-    card.classList.add(job.status);
+    card.classList.remove("status-processing", "status-repair", "status-done", "status-failed");
+    card.classList.add("status-" + job.status);
 
     r.statusPill.className = "status-pill " + job.status;
     r.statusPill.textContent = STATUS_TEXT[job.status] || job.status;
-    r.spinner.style.display = job.status === "processing" ? "inline-block" : "none";
-    r.stageText.textContent = job.status === "processing"
-      ? (job.stage_label || job.stage) + "…"
-      : (job.status === "done" ? "样张已生成" : "批次已失败");
+    r.spinner.style.display =
+      job.status === "processing" || job.status === "repair" ? "inline-block" : "none";
+    if (job.status === "done") {
+      r.stageText.textContent = "样张已生成";
+    } else if (job.status === "failed") {
+      r.stageText.textContent = "批次已失败";
+    } else if (job.status === "repair" && job.composing) {
+      r.stageText.textContent = "正在合成样张（期间补传会作废旧样张）…";
+    } else {
+      r.stageText.textContent = (job.stage_label || job.stage) + "…";
+    }
 
     // 进度条：以页处理数为主，尚未读到页数时给一个初始宽度。
     let pct = 0;
@@ -213,6 +363,12 @@
       pct = 100;
     } else {
       pct = 6;
+    }
+    // 待补传时按补传完成度展示后半段进度。
+    if (job.status === "repair" && job.repairs && job.repairs.length > 0) {
+      const doneRepairs = job.repairs.filter((p) => p.status === "done").length;
+      const repairPct = Math.round((doneRepairs / job.repairs.length) * 100);
+      pct = Math.max(pct, repairPct);
     }
     r.bar.style.width = pct + "%";
     r.bar.className = "progress-bar" + (job.status === "done" ? " done" : job.status === "failed" ? " failed" : "");
@@ -244,19 +400,8 @@
       });
     }
 
-    // 失败页清单
-    if (job.failed_pages.length > 0) {
-      r.errorPanel.hidden = false;
-      r.failedList.innerHTML = "";
-      job.failed_pages.forEach((p) => {
-        const li = h("li");
-        li.appendChild(h("span", "page-ref", "【" + p.volume + "】" + p.page));
-        li.appendChild(h("span", "err-msg", p.error || "解码失败"));
-        r.failedList.appendChild(li);
-      });
-    } else {
-      r.errorPanel.hidden = true;
-    }
+    // 坏页补传面板（含每个坏页的进度、失败原因与补传控件）
+    renderRepairPanel(card, job);
 
     if (job.status === "failed" && job.error) {
       r.batchError.hidden = false;

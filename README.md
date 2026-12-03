@@ -7,13 +7,22 @@
 - 网页可一次提交两个批次（`批次 A` / `批次 B`，也可只交一批），也支持两个标签页
   各自并发提交；
 - **展开与渲染共用两个工位**：一个固定 2 线程的任务池同时承担外层/子 ZIP 解压、
-  PNG 解码缩图、样张合成；同一批的多页缩图最多两路并行，两批同时派出的任务在
-  同一队列里公平调度、全部跑完（已用并发测试与线上峰值 `peak_active=2` 验证）；
-- 编排采用“每批一个编排线程 + 工位池叶子任务”的结构，编排线程不占工位，工位任务
-  之间不互相等待，不存在池内死锁；
-- **一页解码失败**：页面卡片标出 `册名/页名/错误原因`，该批标记失败且**不生成
-  样张**（下载接口返回 409）；另一批照常处理、照常出样张；
-- 页面每秒轮询各批状态：阶段、册/页计数与进度条、每册展开与缩图进度、失败页清单、
+  PNG 解码缩图、样张合成、**坏页补传的缩图与重新合成**；同一批的多页缩图最多两路
+  并行，两批同时派出的任务在同一队列里公平调度、全部跑完（并发测试与线上峰值
+  `peak_active=2` 验证）；
+- 编排采用“每批一个编排线程 + 一个补传编排线程 + 工位池叶子任务”的结构，编排线程
+  不占工位，工位任务之间不互相等待，不存在池内死锁；
+- **坏页补传**：一页解码失败时该批进入“待补传”（不再是终态失败），排版员可在卡片里
+  按 **册名 + 页名** 补传 PNG，坏页全部补齐后**用原批次号、原下载链接**出样张：
+  - 原先成功的缩图**直接沿用**，只有补传页重新解码（补传缩图写入与坏页相同的固定
+    路径，覆盖旧文件）；
+  - 同一页发布样张前可**反复补传**，只认**最后受理**的文件；较早受理、较晚才跑完的
+    渲染结果按纪元号（epoch）一律作废，已发布样张不会被陈旧结果覆盖；
+  - **不同页可同时处理**（两工位并行）；补传的坏 PNG 会回传失败原因，可继续补传；
+  - 所有坏页最后受理的文件都成功出缩图后才自动合成样张；**合成期间再受理补传，正在
+    合成的样张立即作废**（删除文件、下载链接暂返 409），等新缩图齐备后重新出图；
+  - 网页逐页显示补传进度（等待补传/已受理排队/缩图中/成功/失败）与失败原因；
+- 页面每秒轮询各批状态：阶段、册/页计数与进度条、每册展开与缩图进度、坏页补传面板、
   事件日志、工位占用（`active/2`）；完成后可在页内预览样张或下载
   `{批次名}_缩略样张.png`；
 - 支持中文册名/页名（自然排序认识 `page_2 < page_10` 与 `第一册 < 第二册 < 第十册`），
@@ -27,21 +36,24 @@ app/
   __init__.py
   pool.py          # StationPool：两个共用工位的任务队列
   imaging.py       # 安全解包(zip-slip 防护)、自然排序、缩图、样张几何与绘制、字体
-  jobs.py          # Job 状态 + JobManager 批次编排（每批一个编排线程）
+  jobs.py          # Job 状态 + JobManager 批次编排与坏页补传编排（每批两个后台线程）
   server.py        # Flask 路由 / API / 应用工厂（gunicorn 入口 app.server:app）
   templates/index.html
   static/styles.css
-  static/app.js    # 原生 JS：提交、拖拽、轮询、卡片渲染、样张灯箱
+  static/app.js    # 原生 JS：提交、拖拽、轮询、卡片、逐页补传面板、样张灯箱
 tests/
-  fixtures.py      # 现场绘制扫描页并打包出 batch_a/batch_b/batch_bad/notazip 夹具
-  test_pipeline.py # 排序、工位并行、两批并发、失败隔离、像素级页序核对
-  test_http.py     # Flask test_client：两批同表单、并发 POST、轮询、下载、错误码
+  fixtures.py      # 现场绘制扫描页并打包出 batch_a/b/bad/bad2/notazip 夹具
+  test_pipeline.py # 排序、工位并行、两批并发、失败隔离（待补传）、像素级页序核对
+  test_repair.py   # 补传全流程：沿用、并发、纪元作废、合成换页、错误码
+  test_http.py     # Flask test_client：两批同表单、并发 POST、轮询、补传、下载、错误码
 Dockerfile
 docker-compose.yml
 requirements.txt
 ```
 
-运行期数据（上传 ZIP、解压中间产物、缩图、样张）默认在 `./data/<job_id>/`；
+运行期数据（上传 ZIP、解压中间产物、缩图、**逐纪元补传 PNG**、样张）默认在
+`./data/<job_id>/`；其中 `repairs/<册>_<页>/epoch_N.png` 保留每次受理的补传文件，
+`thumbs/<册>_<页>.jpg` 是当前生效缩图（好页沿用、坏页被补传结果覆盖）。
 Compose 把 `./data` 挂载进容器 `/app/data`。
 
 ## 输入格式
@@ -109,12 +121,20 @@ docker compose down
 | `GET` | `/` | 上传与进度页面 |
 | `POST` | `/api/batches` | `multipart/form-data`，字段 `batch_a`、`batch_b`（均可选，至少一个）；返回各槽位 `{id,name,slot}` |
 | `GET` | `/api/jobs` | 全部批次状态（前端轮询） |
-| `GET` | `/api/jobs/<id>` | 单批状态：阶段、计数、册列表、失败页、事件、`sheet_url` |
-| `GET` | `/api/jobs/<id>/sheet` | 预览样张 PNG；加 `?dl=1` 为附件下载（文件名含中文） |
+| `GET` | `/api/jobs/<id>` | 单批状态：阶段、计数、册列表、失败页、**逐页补传状态 `repairs`**、事件、`sheet_url` |
+| `POST` | `/api/jobs/<id>/repairs` | 按册/页补传坏页：字段 `volume`、`page`、`png`（.png）；返回 202 与更新后的补传记录 |
+| `GET` | `/api/jobs/<id>/sheet` | 预览样张 PNG；加 `?dl=1` 为附件下载（文件名含中文）。待补传/合成中返回 409，**链接本身始终不变** |
 | `GET` | `/api/health` | `{ok, stations, active, queued, peak_active}` |
 
 批次状态：`processing`（`stage` 为 checking / expanding_batch /
-expanding_volumes / rendering / composing）→ `done` 或 `failed`。
+expanding_volumes / rendering / composing）→ 成功直接 `done`；出现坏页则
+→ `repair`（`stage` 为 repair_waiting / repair_rendering / repair_composing），
+补传齐备后 → `done`；只有结构性错误（非法 ZIP、子包损坏、整批无 PNG 等）才是
+不可补传的 `failed`。补传页状态：`waiting`（等待补传）/ `queued`（已受理排队）/
+`rendering`（出缩图中）/ `done` / `failed`（带错误原因，可再次补传）。
+
+补传接口的错误码：缺字段或非 PNG → `400`；批次不存在或册/页不在失败页清单 →
+`404`；批次仍在初次处理、已发布样张或结构性失败 → `409`。
 
 ## 自测
 
@@ -124,38 +144,44 @@ python -m unittest discover -t . -s tests -v
 
 `tests/fixtures.py` 会用 Pillow 现场绘制带主色块的扫描页并打包（不依赖任何外部
 下载数据）；其中 `batch_a.zip` 的页名故意逆序写入，用于验证排序来自页名而非
-ZIP 顺序；`batch_bad.zip` 的 `坏册/broken.png` 是截断的真实 PNG，用于触发解码失败。
+ZIP 顺序；`batch_bad.zip` 的 `坏册/broken.png` 与 `batch_bad2.zip` 两册各一个
+截断 PNG，用于触发解码失败与补传/并发/合成换页测试。
 
 ### 本次实际执行过的验证（开发环境 Python 3.11 / Flask 3.0.3 / Pillow 10.4.0）
 
 1. `python -m compileall app tests` 通过；`node --check app/static/app.js` 通过。
-2. 全量 unittest **12 项全部通过**：
+2. 全量 unittest **22 项全部通过**：
    - 自然排序：`page_1 < page_2 < page_10 < page_100`；中文册名
      `第一册 < 第二册 < 第三册 < 第十册 < 第十一册`；带子目录页名排序；
    - 工位池屏障测试：2 个任务在 2 工位上真正并行（单工位会死锁超时），
      且 6 个短任务全部完成、并发峰值 ≤ 2；
    - 流水线集成：两批同时提交均 `done`；**按样张格子中心像素逐格比对预期主色**，
      证明样张上的册/页顺序与自然排序一致（不只看状态）；
-   - 失败隔离：`batch_bad` 中 `坏册/broken.png` 报 `OSError: image file is
-     truncated`，失败清单含册名与页名，`sheet_path` 不存在；同批好页仍计数；
-     并发的 `batch_a` 正常出样张；
+   - 坏批进入 `repair`（不再是终态失败）：`坏册/broken.png` 报
+     `OSError: image file is truncated`，逐页补传记录初始为 `waiting`、
+     `sheet_path` 不存在；并发的好批正常出样张；
+   - **补传专项（`test_repair.py`，8 项）**：好 PNG 补传后用原批次号/原链接出样张；
+     坏 PNG 回传原因且可重试；双坏页在两工位并行（实测峰值=2）；同页两次补传时
+     “早受理晚完成”的陈旧纪元结果作废、已发布样张不被覆盖；**合成期间受理补传
+     （同页与另一页两种场景）在途样张作废并重新合成**，未改页的缩图沿用不重渲染；
+     好页缩图 mtime 不变（直接沿用）；非 PNG/未知页/发布后补传等错误码；
    - 非法 ZIP、空提交、错误扩展名、404、样张 409 等错误路径；
-   - Flask test_client：一个 multipart 请求带两批、轮询、下载 PNG 魔数与
-     `Content-Disposition`、两个线程分别 POST 坏/好批次的隔离。
-3. 用 **gunicorn（与 Dockerfile 相同的入口和参数）** 实启服务，`curl` 与
-   `/tmp/proof-e2e/drive.py` 做了真实 HTTP 端到端：
-   - 一次表单提交 `batch_a + batch_b`：分别 5 页 / 3 页全部成功，下载到
-     `sheet_a.png`（134KB）、`sheet_b.png`（93KB），响应头
-     `filename*=UTF-8''batch_a_缩略样张.png` 正确；
-   - 两线程并发提交坏批 + 好批：坏批失败页为 `坏册/broken.png`、取样张 409；
-     好批完成；`/api/health` 记录 `peak_active=2`；
-   - 人工查看生成的两张样张 PNG：中文册名/计数、页名、颜色顺序、版面均正确
-     （初次本地验证时发现粗体册名在“仅有一款常规中文字体”的环境回落 DejaVu
-     出现豆腐块，已修复为粗体候选回退常规 CJK 字体，重启后复验正常；
-     Docker 镜像内置 Noto CJK Bold，不受此问题影响）。
-4. 前端 DOM 冒烟：用 jsdom 加载真实页面与 `app.js`、把 `fetch` 指向运行中的
-   服务，验证卡片渲染、轮询更新、失败页与样张 `<img>` 挂载（见
-   `tests/` 之外的临时脚本，未纳入仓库）。
+   - Flask test_client：一个 multipart 请求带两批、轮询、补传受理 202、下载 PNG
+     魔数与 `Content-Disposition`、坏/好批次隔离、补传全链路 HTTP 状态。
+3. 用 **gunicorn（与 Dockerfile 相同的入口和参数，1 worker + 8 threads）** 实启
+   服务，真实 HTTP 端到端（独立驱动脚本，8 项断言）全部通过：
+   - 坏批 → 待补传（原下载链接返 409 但保持不变）→ 坏 PNG 补传失败并回传原因 →
+     好 PNG 补传成功 → 原 `/api/jobs/<id>/sheet` 链接下载到完整 PNG（90KB），
+     `Content-Disposition` 解码后为 `batch_bad_缩略样张.png`；发布后再补传返 409；
+   - 双坏页两线程并发补传均成功出样张；`/api/health` 的 `peak_active=2`；
+   - 人工查看样张：补传页已替换坏页且按自然排序落位，好页沿用、版面完整
+     （沙箱无 CJK 字体时中文呈豆腐块，Docker 镜像内置 Noto CJK，不受影响）。
+4. 前端 DOM 冒烟（jsdom 加载真实 `index.html` + `app.js`，fetch 指向运行中的
+   gunicorn）：坏批卡片渲染逐页补传行（册/页名、`等待补传` 徽标、初次失败原因、
+   可用控件）→ 提交补传返回 202 → 轮询后徽标流转为`补传成功`、卡片变 `done`、
+   补传面板收起且控件禁用、样张 `<img>` 挂载到原下载链接。过程中发现并修复了
+   两个真实前端缺陷：卡片状态类名缺少 `status-` 前缀导致 CSS 状态色不生效；
+   出样张后补传行徽标不再刷新。
 
 ## 尚未完成 / 已知限制
 

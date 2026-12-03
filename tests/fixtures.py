@@ -172,10 +172,29 @@ def build_fixtures(out_dir: str | Path) -> dict[str, Any]:
     notazip = root / "notazip.zip"
     notazip.write_text("this is not a zip archive\n", encoding="utf-8")
 
+    # ---- 双坏页批次：两册各含一个截断 PNG，用于补传并行/交错测试 ----
+    batch_bad2 = root / "batch_bad2.zip"
+    bad2_subzips: list[Path] = []
+    for vol_name, good_name, bad_name, good_color in (
+        ("坏册甲", "ok_a.png", "broken_a.png", RED),
+        ("坏册乙", "ok_b.png", "broken_b.png", BLUE),
+    ):
+        vol_dir = build / "bad2" / vol_name
+        make_scan_png(vol_dir / good_name, f"{vol_name} {good_name}", good_color)
+        tmp = make_scan_png(vol_dir / "_tmp.png", "tmp", GRAY)
+        (vol_dir / bad_name).write_bytes(tmp.read_bytes()[:1200])
+        tmp.unlink()
+        colors.setdefault(vol_name, {})[good_name] = list(good_color)
+        sub = build / "bad2" / f"{vol_name}.zip"
+        _write_volume_subzip(vol_dir, sub, [good_name, bad_name])
+        bad2_subzips.append(sub)
+    _write_batch_zip(batch_bad2, bad2_subzips)
+
     manifest = {
         "batch_a": str(batch_a),
         "batch_b": str(batch_b),
         "batch_bad": str(batch_bad),
+        "batch_bad2": str(batch_bad2),
         "notazip": str(notazip),
         "colors": colors,
     }

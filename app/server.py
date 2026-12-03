@@ -1,12 +1,13 @@
 """Flask 渲染页与 JSON API。
 
 路由：
-- ``GET  /``                 上传与进度页面；
-- ``POST /api/batches``      一次 multipart 提交两批 ZIP（字段 batch_a / batch_b，均可缺省）；
-- ``GET  /api/jobs``         全部批次状态（轮询）；
-- ``GET  /api/jobs/<id>``    单个批次状态；
+- ``GET  /``                     上传与进度页面；
+- ``POST /api/batches``          一次 multipart 提交两批 ZIP（字段 batch_a / batch_b，均可缺省）；
+- ``GET  /api/jobs``             全部批次状态（轮询）；
+- ``GET  /api/jobs/<id>``        单个批次状态；
+- ``POST /api/jobs/<id>/repairs``  按册名/页名补传一个坏页 PNG（字段 volume / page / png）；
 - ``GET  /api/jobs/<id>/sheet``  下载/预览该批样张 PNG（``?dl=1`` 强制附件下载）；
-- ``GET  /api/health``       健康检查与工位占用。
+- ``GET  /api/health``           健康检查与工位占用。
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import Any
 
 from flask import Flask, jsonify, render_template, request, send_file
 
-from .jobs import JobManager
+from .jobs import JobManager, RepairError
 
 
 def create_app(data_dir: str | Path | None = None,
@@ -80,13 +81,38 @@ def create_app(data_dir: str | Path | None = None,
             return jsonify(error="请至少选择一个批次 ZIP 后再提交"), 400
         return jsonify(jobs=slots), 201
 
+    @app.post("/api/jobs/<job_id>/repairs")
+    def upload_repair(job_id: str) -> Any:
+        """按册名 + 页名补传一个坏页 PNG；同一页重复补传只认最后受理的文件。"""
+        volume_name = (request.form.get("volume") or "").strip()
+        page_name = (request.form.get("page") or "").strip()
+        if not volume_name or not page_name:
+            return jsonify(error="请同时指定册名（volume）与页名（page）"), 400
+        upload = request.files.get("png")
+        if upload is None or not upload.filename:
+            return jsonify(error="请选择要补传的 .png 文件（字段名 png）"), 400
+        try:
+            record = manager.accept_repair(job_id, volume_name, page_name, upload)
+        except RepairError as exc:
+            return jsonify(error=exc.message), exc.status_code
+        job = manager.get(job_id)
+        payload = {"repair": record}
+        if job is not None:
+            payload["job"] = job.to_dict()
+        return jsonify(payload), 202
+
     @app.get("/api/jobs/<job_id>/sheet")
     def download_sheet(job_id: str) -> Any:
         job = manager.get(job_id)
         if job is None:
             return jsonify(error="批次不存在"), 404
         if job.status != "done" or not job.sheet_path.is_file():
-            return jsonify(error="样张尚未生成或该批未出样张"), 409
+            hint = "样张尚未生成"
+            if job.status == "repair":
+                hint = "坏页尚未全部补传成功，样张暂不可用（原下载链接保持不变）"
+            elif job.combo_active:
+                hint = "样张正在重新合成，请稍候"
+            return jsonify(error=hint), 409
         as_attachment = request.args.get("dl") == "1"
         download_name = f"{Path(job.original_name).stem}_缩略样张.png"
         return send_file(

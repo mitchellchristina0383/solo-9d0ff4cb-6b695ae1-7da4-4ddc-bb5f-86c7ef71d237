@@ -31,10 +31,21 @@ class HttpTests(unittest.TestCase):
             resp = client.get(f"/api/jobs/{job_id}")
             self.assertEqual(resp.status_code, 200)
             job = resp.get_json()
-            if job["status"] in ("done", "failed"):
+            if job["status"] in ("done", "failed", "repair"):
                 return job
             time.sleep(0.2)
         raise AssertionError(f"job {job_id} 超时未结束")
+
+    def _wait_status(self, job_id: str, statuses: set[str],
+                     timeout: float = 120) -> dict:
+        client = self.app.test_client()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            job = client.get(f"/api/jobs/{job_id}").get_json()
+            if job["status"] in statuses:
+                return job
+            time.sleep(0.2)
+        raise AssertionError(f"job {job_id} 未进入 {statuses}")
 
     def test_index_and_health(self) -> None:
         client = self.app.test_client()
@@ -131,9 +142,10 @@ class HttpTests(unittest.TestCase):
         bad_job = self._wait_job(outcomes["bad"]["id"])
         good_job = self._wait_job(outcomes["good"]["id"])
 
-        self.assertEqual(bad_job["status"], "failed")
+        self.assertEqual(bad_job["status"], "repair")
         self.assertEqual(bad_job["failed_pages"][0]["volume"], "坏册")
         self.assertEqual(bad_job["failed_pages"][0]["page"], "broken.png")
+        self.assertEqual(bad_job["repairs"][0]["status"], "waiting")
 
         self.assertEqual(good_job["status"], "done", good_job.get("error"))
 
@@ -170,6 +182,144 @@ class HttpTests(unittest.TestCase):
         job = self._wait_job(resp.get_json()["jobs"]["a"]["id"])
         self.assertEqual(job["status"], "failed")
         self.assertIn("ZIP", job["error"])
+
+    def test_repair_flow_over_http_keeps_job_id_and_sheet_link(self) -> None:
+        """端到端：坏批 -> 待补传 -> 补传 PNG -> 原批次号/原下载链接出样张。"""
+        from tests.fixtures import make_scan_png
+
+        client = self.app.test_client()
+        with open(self.manifest["batch_bad"], "rb") as fh:
+            resp = client.post(
+                "/api/batches",
+                data={"batch_a": (fh, "batch_bad.zip")},
+                content_type="multipart/form-data",
+            )
+        job_id = resp.get_json()["jobs"]["a"]["id"]
+        bad_job = self._wait_job(job_id)
+        self.assertEqual(bad_job["status"], "repair")
+        self.assertTrue(bad_job["repairable"])
+        self.assertEqual(len(bad_job["repairs"]), 1)
+        self.assertEqual(bad_job["repairs"][0]["volume"], "坏册")
+        self.assertEqual(bad_job["repairs"][0]["page"], "broken.png")
+
+        # 待补传期间下载链接保持，但返回 409
+        blocked = client.get(f"/api/jobs/{job_id}/sheet")
+        self.assertEqual(blocked.status_code, 409)
+        blocked.close()
+
+        good_png = Path(self._tmp.name) / "fixed.png"
+        make_scan_png(good_png, "修好的页", (12, 110, 80))
+        with open(good_png, "rb") as fh:
+            resp = client.post(
+                f"/api/jobs/{job_id}/repairs",
+                data={
+                    "volume": "坏册",
+                    "page": "broken.png",
+                    "png": (fh, "broken.png"),
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 202, resp.data)
+        body = resp.get_json()
+        self.assertEqual(body["repair"]["attempts"], 1)
+        self.assertEqual(body["job"]["status"], "repair")
+
+        done_job = self._wait_status(job_id, {"done", "failed"})
+        self.assertEqual(done_job["status"], "done", done_job.get("error"))
+        self.assertEqual(done_job["repairs"][0]["status"], "done")
+        # 原下载链接沿用
+        self.assertEqual(done_job["sheet_url"], f"/api/jobs/{job_id}/sheet")
+
+        sheet = client.get(f"/api/jobs/{job_id}/sheet?dl=1")
+        self.assertEqual(sheet.status_code, 200)
+        self.assertTrue(sheet.data.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertIn("attachment", sheet.headers.get("Content-Disposition", ""))
+        sheet.close()
+
+    def test_repair_validation_and_repeat_reupload_over_http(self) -> None:
+        from tests.fixtures import make_scan_png
+
+        client = self.app.test_client()
+        with open(self.manifest["batch_bad"], "rb") as fh:
+            resp = client.post(
+                "/api/batches",
+                data={"batch_a": (fh, "batch_bad.zip")},
+                content_type="multipart/form-data",
+            )
+        job_id = resp.get_json()["jobs"]["a"]["id"]
+        self._wait_job(job_id)
+
+        # 缺字段
+        resp = client.post(f"/api/jobs/{job_id}/repairs", data={},
+                           content_type="multipart/form-data")
+        self.assertEqual(resp.status_code, 400)
+
+        # 非 PNG
+        resp = client.post(
+            f"/api/jobs/{job_id}/repairs",
+            data={"volume": "坏册", "page": "broken.png",
+                  "png": (io.BytesIO(b"x"), "note.txt")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(resp.status_code, 400)
+
+        # 不存在的册/页
+        good_png = Path(self._tmp.name) / "fixed.png"
+        make_scan_png(good_png, "修好的页", (12, 110, 80))
+        with open(good_png, "rb") as fh:
+            resp = client.post(
+                f"/api/jobs/{job_id}/repairs",
+                data={"volume": "坏册", "page": "ghost.png",
+                      "png": (fh, "ghost.png")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 404)
+
+        # 先传一个截断 PNG -> 补传失败、批次仍待补传
+        broken = Path(self._tmp.name) / "still_broken.png"
+        broken.write_bytes(good_png.read_bytes()[:800])
+        with open(broken, "rb") as fh:
+            resp = client.post(
+                f"/api/jobs/{job_id}/repairs",
+                data={"volume": "坏册", "page": "broken.png",
+                      "png": (fh, "broken.png")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 202)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            state = client.get(f"/api/jobs/{job_id}").get_json()
+            rec = state["repairs"][0]
+            if rec["status"] == "failed":
+                break
+            time.sleep(0.2)
+        self.assertEqual(rec["status"], "failed")
+        self.assertTrue(rec["error"])
+        self.assertEqual(state["status"], "repair")
+
+        # 再传好 PNG -> 出样张；同页两次受理，只认最后一次
+        with open(good_png, "rb") as fh:
+            resp = client.post(
+                f"/api/jobs/{job_id}/repairs",
+                data={"volume": "坏册", "page": "broken.png",
+                      "png": (fh, "broken.png")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 202)
+        self.assertEqual(resp.get_json()["repair"]["attempts"], 2)
+        done_job = self._wait_status(job_id, {"done", "failed"})
+        self.assertEqual(done_job["status"], "done")
+        self.assertEqual(done_job["repairs"][0]["status"], "done")
+
+        # 出样张后再补传 -> 409
+        with open(good_png, "rb") as fh:
+            resp = client.post(
+                f"/api/jobs/{job_id}/repairs",
+                data={"volume": "坏册", "page": "broken.png",
+                      "png": (fh, "broken.png")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 409)
 
 
 if __name__ == "__main__":
