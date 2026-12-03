@@ -1,0 +1,14 @@
+services:
+  proofsheet:
+    build: .
+    container_name: proofsheet
+    ports:
+      - "8000:8000"
+    volumes:
+      # 上传的批次、解压中间产物与生成的样张都落在宿主机 ./data
+      - ./data:/app/data
+    environment:
+      - DATA_DIR=/app/data
+      - STATIONS=2
+      - MAX_UPLOAD_BYTES=2147483648
+    restart: unless-stopped

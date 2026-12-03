@@ -1,0 +1,13 @@
+# 运行时数据（上传 ZIP、解压产物、样张）
+/data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 本地临时与测试产物
+/tmp-*
+*.log

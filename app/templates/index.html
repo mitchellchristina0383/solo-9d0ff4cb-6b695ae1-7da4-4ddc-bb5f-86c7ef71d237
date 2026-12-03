@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>扫描册页缩略样张 · 页序核对</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <div>
+      <h1>扫描册页缩略样张核对</h1>
+      <p class="subtitle">一次提交两批 ZIP：每批按册分成子 ZIP，子包内为 PNG 扫描页；自动缩图并按册名、页名排成一张样张 PNG。</p>
+    </div>
+    <div class="station-badge" id="station-badge" title="展开与缩图渲染共用的工位占用">
+      <span class="dot"></span>
+      共用工位 <strong id="station-active">–</strong>/2
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="card upload-card" aria-labelledby="upload-title">
+    <h2 id="upload-title">提交批次</h2>
+    <form id="batch-form">
+      <div class="slot-grid">
+        <label class="slot-drop" id="drop-a" for="batch_a">
+          <span class="slot-tag tag-a">批次 A</span>
+          <span class="slot-hint">点击选择或拖入批次 ZIP</span>
+          <span class="slot-file" id="file-a">未选择文件</span>
+          <input type="file" id="batch_a" name="batch_a" accept=".zip,application/zip" class="file-input-hidden">
+        </label>
+        <label class="slot-drop" id="drop-b" for="batch_b">
+          <span class="slot-tag tag-b">批次 B</span>
+          <span class="slot-hint">点击选择或拖入批次 ZIP（可只交一批）</span>
+          <span class="slot-file" id="file-b">未选择文件</span>
+          <input type="file" id="batch_b" name="batch_b" accept=".zip,application/zip" class="file-input-hidden">
+        </label>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary" id="submit-btn">同时提交所选批次</button>
+        <span class="form-msg" id="form-msg" role="alert"></span>
+      </div>
+      <p class="format-note">
+        目录结构示例：<code>批次A.zip → 第一册.zip / 第二册.zip → 001.png、002.png …</code>。
+        同一批的多页并行缩图；两批任务共享 2 个工位同时推进。任一页解码失败时，
+        该批会标出失败页名且不出样张，另一批不受影响。
+      </p>
+    </form>
+  </section>
+
+  <section id="jobs-section" aria-live="polite">
+    <div class="section-head">
+      <h2>批次进度与样张</h2>
+      <button type="button" class="btn btn-ghost" id="refresh-btn">立即刷新</button>
+    </div>
+    <div id="jobs-grid" class="jobs-grid">
+      <p class="empty-hint" id="empty-hint">还没有批次任务。提交后这里会显示每批的展开、缩图进度、失败页清单和样张下载。</p>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="wrap">Flask + Pillow · 展开与渲染共用两个工位 · Docker Compose 可启动</div>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
